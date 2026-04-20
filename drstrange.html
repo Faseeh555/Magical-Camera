@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>✨ Strange Magic v3</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#000; overflow:hidden; width:100vw; height:100vh; font-family:'Segoe UI',sans-serif; }
+
+  /* Video: mirror so it feels like a mirror (selfie view) */
+  #video {
+    position:absolute; inset:0; width:100%; height:100%;
+    object-fit:cover; transform:scaleX(-1); opacity:0.85;
+  }
+
+  /* Canvas: NO CSS mirror. We flip X in JS when converting landmarks → screen coords */
+  #canvas {
+    position:absolute; inset:0; width:100%; height:100%;
+  }
+
+  #hud {
+    position:absolute; top:14px; left:50%; transform:translateX(-50%);
+    font-size:13px; letter-spacing:4px; color:rgba(255,180,60,0.85);
+    pointer-events:none; z-index:20; text-shadow:0 0 12px #ff8800;
+  }
+  #gname {
+    position:absolute; top:48px; left:50%; transform:translateX(-50%);
+    font-size:19px; letter-spacing:5px; font-weight:bold; color:#ffcc44;
+    pointer-events:none; z-index:20; text-shadow:0 0 22px #ff8800;
+    opacity:0; transition:opacity 0.2s; white-space:nowrap;
+  }
+  #tips {
+    position:absolute; bottom:18px; left:14px;
+    font-size:11px; line-height:2.1; letter-spacing:1px;
+    color:rgba(255,180,60,0.45); pointer-events:none; z-index:20;
+  }
+  #loading {
+    position:absolute; inset:0; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; background:#000;
+    z-index:200; gap:20px; transition:opacity 1s;
+    color:rgba(255,180,60,0.9); font-size:14px; letter-spacing:4px;
+  }
+  .ring {
+    width:58px; height:58px; border-radius:50%;
+    border:2px solid transparent;
+    border-top:2px solid #ff8800; border-right:2px solid #ffcc00;
+    animation:spin 1s linear infinite; box-shadow:0 0 20px #ff8800;
+  }
+  @keyframes spin { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<div id="container">
+  <video id="video" playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="hud">✦ STRANGE MAGIC ✦</div>
+  <div id="gname"></div>
+  <div id="tips">
+    🔥 Rotate palm in a circle → Fire Portal<br>
+    ⚡ Touch all fingertips of both hands, then pull apart → 5 Energy Lines<br>
+    ✨ Open palm held still → Rune Shield<br>
+    💫 Peace sign ✌️ → Star Burst<br>
+    🌀 Both fists close → Thunder Clap<br>
+    💖 Finger heart (thumb × index) → Rainbow Hearts
+  </div>
+</div>
+
+<div id="loading">
+  <div class="ring"></div>
+  <div id="load-text">LOADING MYSTIC ARTS...</div>
+</div>
+
+<script>
+const video  = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx    = canvas.getContext('2d');
+const gname  = document.getElementById('gname');
+
+function resize() { canvas.width = window.innerWidth; canvas.height = window.innerHeight; }
+window.addEventListener('resize', resize); resize();
+const W = () => canvas.width;
+const H = () => canvas.height;
+
+// ── Convert landmark → screen pixel (mirrored to match selfie video) ─────────
+// MediaPipe gives x in [0,1] left=0, right=1 from camera's POV.
+// Since video CSS is scaleX(-1), we must ALSO flip x for canvas.
+function lx(lm) { return (1 - lm.x) * W(); }
+function ly(lm) { return lm.y * H(); }
+function lpt(lm) { return { x: lx(lm), y: ly(lm) }; }
+
+// ── Particle ──────────────────────────────────────────────────────────────────
+class Particle {
+  constructor(x, y, vx, vy, color, glow, size, decay, gravity=0, type='dot') {
+    Object.assign(this,{x,y,vx,vy,color,glow,size,decay,gravity,type});
+    this.life=1; this.angle=Math.random()*Math.PI*2; this.spin=(Math.random()-.5)*.15;
+  }
+  update() {
+    this.x+=this.vx; this.y+=this.vy; this.vy+=this.gravity;
+    this.vx*=.97; this.vy*=.97; this.life-=this.decay;
+    this.size*=.976; this.angle+=this.spin;
+  }
+  draw() {
+    if(this.life<=0) return;
+    ctx.save(); ctx.globalAlpha=Math.min(this.life,1);
+    ctx.shadowBlur=16; ctx.shadowColor=this.glow; ctx.fillStyle=this.color;
+    ctx.translate(this.x,this.y); ctx.rotate(this.angle);
+    if(this.type==='spark'){
+      ctx.fillRect(-this.size*2.5,-1,this.size*5,2);
+    } else if(this.type==='star'){
+      ctx.beginPath();
+      for(let i=0;i<10;i++){
+        const r=i%2===0?this.size:this.size*.4;
+        const a=(i/10)*Math.PI*2-Math.PI/2;
+        i===0?ctx.moveTo(Math.cos(a)*r,Math.sin(a)*r):ctx.lineTo(Math.cos(a)*r,Math.sin(a)*r);
+      }
+      ctx.closePath(); ctx.fill();
+    } else {
+      ctx.beginPath(); ctx.arc(0,0,this.size,0,Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
+let particles=[];
+function spawnP(x,y,{speed=3,color='#ff8800',glow='#ff4400',size=3,decay=0.02,gravity=0,type='dot',angle}={}) {
+  const a = angle!=null ? angle : Math.random()*Math.PI*2;
+  particles.push(new Particle(x,y, Math.cos(a)*speed*(0.5+Math.random()*0.5), Math.sin(a)*speed*(0.5+Math.random()*0.5), color,glow,size,decay,gravity,type));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  FIRE PORTAL — detect circular WRIST motion
+// ─────────────────────────────────────────────────────────────────────────────
+const TRAIL_LEN = 80;
+let wristTrail = []; // {x,y,t}
+let portalFade = 0;
+let portalPos  = {x:0,y:0};
+let portalRad  = 100;
+let circleAngle = 0;
+
+function trackWrist(lms) {
+  const w = lpt(lms[0]);
+  wristTrail.push({x:w.x, y:w.y, t:performance.now()});
+  if(wristTrail.length > TRAIL_LEN) wristTrail.shift();
+}
+
+function checkCircle() {
+  const now = performance.now();
+  const pts = wristTrail.filter(p => now - p.t < 2000);
+  if(pts.length < 25) return false;
+
+  // bounding box
+  let minX=1e9,maxX=-1e9,minY=1e9,maxY=-1e9;
+  pts.forEach(p=>{ minX=Math.min(minX,p.x); maxX=Math.max(maxX,p.x); minY=Math.min(minY,p.y); maxY=Math.max(maxY,p.y); });
+  const spanX=maxX-minX, spanY=maxY-minY;
+  if(spanX<70 || spanY<55) return false; // too small
+
+  const cx=(minX+maxX)/2, cy=(minY+maxY)/2;
+
+  // accumulate signed angular sweep
+  const angles = pts.map(p => Math.atan2(p.y-cy, p.x-cx));
+  let sweep=0;
+  for(let i=1;i<angles.length;i++){
+    let da=angles[i]-angles[i-1];
+    while(da> Math.PI) da-=2*Math.PI;
+    while(da<-Math.PI) da+=2*Math.PI;
+    sweep+=da;
+  }
+  if(Math.abs(sweep) < Math.PI*1.4) return false; // need ~252°
+
+  return { cx, cy, radius: Math.max(75, Math.min((spanX+spanY)/4, 130)) };
+}
+
+function drawFirePortal(cx,cy,rad) {
+  circleAngle+=0.045;
+
+  // dark inner void
+  const vg=ctx.createRadialGradient(cx,cy,0,cx,cy,rad*.88);
+  vg.addColorStop(0,'rgba(0,2,12,0.97)'); vg.addColorStop(.7,'rgba(4,1,18,0.88)'); vg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.save(); ctx.beginPath(); ctx.arc(cx,cy,rad*.88,0,Math.PI*2); ctx.fillStyle=vg; ctx.fill(); ctx.restore();
+
+  // layered fire ring
+  [[40,'#881000',.18],[28,'#cc2800',.35],[18,'#ff4400',.55],[11,'#ff8800',.75],[6,'#ffcc00',.9],[3,'#fffacc',1]]
+  .forEach(([w,c,a])=>{
+    ctx.save(); ctx.beginPath(); ctx.arc(cx,cy,rad,0,Math.PI*2);
+    ctx.strokeStyle=c; ctx.lineWidth=w; ctx.shadowBlur=50; ctx.shadowColor='#ff5500';
+    ctx.globalAlpha=a; ctx.stroke(); ctx.restore();
+  });
+
+  // rotating spokes
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(circleAngle*.55);
+  for(let i=0;i<12;i++){
+    const a=(i/12)*Math.PI*2;
+    ctx.save(); ctx.rotate(a);
+    ctx.beginPath(); ctx.moveTo(14,0); ctx.lineTo(rad*.8,0);
+    ctx.strokeStyle=`rgba(255,140,20,${.12+.12*Math.sin(circleAngle*4+i)})`;
+    ctx.lineWidth=1.5; ctx.shadowBlur=8; ctx.shadowColor='#ff8800'; ctx.stroke(); ctx.restore();
+  }
+  ctx.restore();
+
+  // counter ring
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(-circleAngle);
+  ctx.beginPath(); ctx.arc(0,0,rad*.54,0,Math.PI*2);
+  ctx.strokeStyle='rgba(255,160,30,0.38)'; ctx.lineWidth=2; ctx.shadowBlur=14; ctx.shadowColor='#ff9900'; ctx.stroke();
+  ctx.restore();
+
+  // sparks on ring
+  for(let i=0;i<22;i++){
+    const a=circleAngle*(i%2===0?1:-.8)+(i/22)*Math.PI*2;
+    const jitter=(Math.random()-.5)*13;
+    const px=cx+Math.cos(a)*(rad+jitter), py=cy+Math.sin(a)*(rad+jitter);
+    if(Math.random()<.45) spawnP(px,py,{
+      speed:2+Math.random()*3.5, gravity:-0.07,
+      color:['#fff','#ffee55','#ff9900','#ff4400','#cc2200'][Math.floor(Math.random()*5)],
+      glow:'#ff6600', size:1.5+Math.random()*3.5, decay:.045+Math.random()*.04,
+      type:Math.random()<.25?'spark':'dot'
+    });
+    ctx.save(); ctx.beginPath(); ctx.arc(px,py,2.5,0,Math.PI*2);
+    ctx.fillStyle='#ffffaa'; ctx.shadowBlur=12; ctx.shadowColor='#ffaa00'; ctx.globalAlpha=.85; ctx.fill(); ctx.restore();
+  }
+
+  // center glow
+  const cg=ctx.createRadialGradient(cx,cy,0,cx,cy,18);
+  cg.addColorStop(0,'rgba(255,255,200,.95)'); cg.addColorStop(.4,'rgba(255,180,40,.55)'); cg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.save(); ctx.beginPath(); ctx.arc(cx,cy,18,0,Math.PI*2); ctx.fillStyle=cg; ctx.shadowBlur=30; ctx.shadowColor='#ffaa00'; ctx.fill(); ctx.restore();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  5-FINGER ENERGY LINES
+// ─────────────────────────────────────────────────────────────────────────────
+const FINGER_TIPS  = [4,8,12,16,20];
+const FINGER_COLORS = ['#ff44cc','#ff8800','#00ffcc','#aa44ff','#44ff88'];
+const FINGER_GLOW  = ['#ff0088','#ff5500','#00ffaa','#8800ff','#00ff44'];
+
+// State
+let touchActive    = false;  // both hands touching
+let stretchActive  = false;  // pulling apart phase
+let stretchTimer   = 0;
+const STRETCH_HOLD = 120;    // frames lines stay visible after separation
+
+// contact: at least 3 finger-pairs within threshold
+function countTouchingFingers(lms0, lms1) {
+  let count=0;
+  FINGER_TIPS.forEach(ti => {
+    const d=Math.hypot(lx(lms0[ti])-lx(lms1[ti]), ly(lms0[ti])-ly(lms1[ti]));
+    if(d<70) count++;
+  });
+  return count;
+}
+
+function drawEnergyLines(lms0, lms1, alpha=1) {
+  FINGER_TIPS.forEach((ti,fi) => {
+    const t0={x:lx(lms0[ti]), y:ly(lms0[ti])};
+    const t1={x:lx(lms1[ti]), y:ly(lms1[ti])};
+    const len=Math.hypot(t0.x-t1.x,t0.y-t1.y);
+    const c1=FINGER_COLORS[fi], g1=FINGER_GLOW[fi];
+
+    // lightning passes
+    for(let pass=0;pass<3;pass++){
+      const pts=[];
+      const segs=Math.max(8,Math.floor(len/18));
+      for(let i=0;i<=segs;i++){
+        const t=i/segs;
+        const px=t0.x+(t1.x-t0.x)*t, py=t0.y+(t1.y-t0.y)*t;
+        const jit=(i>0&&i<segs)?(Math.random()-.5)*(pass===0?20:pass===1?9:3):0;
+        const nx=-(t1.y-t0.y)/(len||1), ny=(t1.x-t0.x)/(len||1);
+        pts.push({x:px+nx*jit, y:py+ny*jit});
+      }
+      ctx.save(); ctx.globalAlpha=alpha*(pass===0?.3:pass===1?.6:.95);
+      ctx.beginPath(); ctx.moveTo(pts[0].x,pts[0].y); pts.forEach(p=>ctx.lineTo(p.x,p.y));
+      ctx.strokeStyle=pass===2?'#fff':c1; ctx.lineWidth=pass===0?16:pass===1?6:2;
+      ctx.shadowBlur=35; ctx.shadowColor=g1; ctx.lineCap='round'; ctx.lineJoin='round'; ctx.stroke();
+      ctx.restore();
+    }
+
+    // tip orbs
+    [t0,t1].forEach(pt=>{
+      ctx.save(); ctx.beginPath(); ctx.arc(pt.x,pt.y,20,0,Math.PI*2);
+      const og=ctx.createRadialGradient(pt.x,pt.y,0,pt.x,pt.y,20);
+      og.addColorStop(0,c1); og.addColorStop(1,'rgba(0,0,0,0)');
+      ctx.fillStyle=og; ctx.shadowBlur=30; ctx.shadowColor=g1; ctx.globalAlpha=alpha*.9; ctx.fill(); ctx.restore();
+      if(Math.random()<.3*alpha) spawnP(pt.x,pt.y,{speed:3,color:c1,glow:g1,size:2+Math.random()*3,decay:.04,type:Math.random()<.3?'spark':'dot'});
+    });
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  RUNE SHIELD — open palm (fingers extended, palm roughly facing camera)
+// ─────────────────────────────────────────────────────────────────────────────
+const RUNES=['ᚠ','ᚢ','ᚦ','ᚨ','ᚱ','ᚲ','ᚷ','ᚹ','ᚺ','ᚾ','ᛁ','ᛃ','ᛟ'];
+let runeRot=0;
+
+function isOpenPalm(lms) {
+  // All 4 fingertips clearly above their base knuckle (MCP)
+  // tip indices: 8,12,16,20 ; MCP indices: 5,9,13,17
+  const pairs=[[8,5],[12,9],[16,13],[20,17]];
+  const fingersUp=pairs.every(([tip,mcp])=> ly(lms[tip]) < ly(lms[mcp]) - H()*0.04);
+  // thumb tip far from pinky tip (spread)
+  const spread=Math.hypot(lx(lms[4])-lx(lms[20]), ly(lms[4])-ly(lms[20]));
+  return fingersUp && spread > W()*0.08;
+}
+
+function drawRuneShield(lms) {
+  runeRot+=0.018;
+  const cx=lx(lms[9]), cy=ly(lms[9]);
+
+  // hexagon
+  ctx.save(); ctx.translate(cx,cy); ctx.rotate(runeRot);
+  ctx.beginPath();
+  for(let i=0;i<6;i++){
+    const a=(i/6)*Math.PI*2-Math.PI/6;
+    i===0?ctx.moveTo(Math.cos(a)*115,Math.sin(a)*115):ctx.lineTo(Math.cos(a)*115,Math.sin(a)*115);
+  }
+  ctx.closePath(); ctx.strokeStyle='#00ffcc'; ctx.lineWidth=2.5;
+  ctx.shadowBlur=28; ctx.shadowColor='#00ffcc'; ctx.globalAlpha=.75; ctx.stroke(); ctx.restore();
+
+  // inner rings
+  [80,50,22].forEach((r,i)=>{
+    ctx.save(); ctx.translate(cx,cy); ctx.rotate(-runeRot*(i===0?1.5:i===1?-2.2:3));
+    ctx.beginPath(); ctx.arc(0,0,r,0,Math.PI*2);
+    ctx.strokeStyle=`rgba(0,255,180,${.42-i*.1})`; ctx.lineWidth=1.5;
+    ctx.shadowBlur=12; ctx.shadowColor='#00ffaa'; ctx.stroke(); ctx.restore();
+  });
+
+  // orbiting rune letters
+  for(let i=0;i<10;i++){
+    const a=runeRot*1.8+(i/10)*Math.PI*2;
+    ctx.save(); ctx.font='bold 16px serif';
+    ctx.fillStyle=`rgba(0,255,180,${.5+.4*Math.sin(runeRot*4+i)})`;
+    ctx.shadowBlur=18; ctx.shadowColor='#00ffaa';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(RUNES[i%RUNES.length], cx+Math.cos(a)*98, cy+Math.sin(a)*98); ctx.restore();
+  }
+
+  // fill glow
+  const sg=ctx.createRadialGradient(cx,cy,0,cx,cy,110);
+  sg.addColorStop(0,'rgba(0,255,180,0.06)'); sg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.save(); ctx.beginPath(); ctx.arc(cx,cy,110,0,Math.PI*2); ctx.fillStyle=sg; ctx.fill(); ctx.restore();
+
+  // sparkles
+  if(Math.random()<.25){
+    const a=Math.random()*Math.PI*2, r=55+Math.random()*55;
+    spawnP(cx+Math.cos(a)*r, cy+Math.sin(a)*r, {speed:.8,decay:.025,size:2,color:'#00ffcc',glow:'#00ffcc',type:'star'});
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  PEACE SIGN → Star Burst
+// ─────────────────────────────────────────────────────────────────────────────
+let starT=0;
+function isPeace(lms) {
+  const indexUp = ly(lms[8])  < ly(lms[5])  - H()*.06;
+  const midUp   = ly(lms[12]) < ly(lms[9])  - H()*.06;
+  const ringDown = ly(lms[16]) > ly(lms[13]) - H()*.01;
+  const pinkyDown= ly(lms[20]) > ly(lms[17]) - H()*.01;
+  return indexUp && midUp && ringDown && pinkyDown;
+}
+function drawStarBurst(lms) {
+  starT+=.06;
+  const cx=(lx(lms[8])+lx(lms[12]))*.5, cy=(ly(lms[8])+ly(lms[12]))*.5-28;
+  for(let i=0;i<12;i++){
+    const a=(i/12)*Math.PI*2+starT;
+    const len=88+Math.sin(starT*2.4+i*.55)*28;
+    const hue=((i/12)*360+starT*55)%360;
+    ctx.save(); ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx+Math.cos(a)*len,cy+Math.sin(a)*len);
+    ctx.strokeStyle=`hsl(${hue},100%,62%)`; ctx.lineWidth=4;
+    ctx.shadowBlur=22; ctx.shadowColor=`hsl(${hue},100%,55%)`; ctx.globalAlpha=.88; ctx.lineCap='round'; ctx.stroke(); ctx.restore();
+    if(Math.random()<.12) spawnP(cx+Math.cos(a)*len, cy+Math.sin(a)*len, {speed:2.5, color:`hsl(${hue},100%,70%)`, glow:`hsl(${hue},100%,55%)`, decay:.03, size:2.5, type:'star'});
+  }
+  for(let i=0;i<6;i++){
+    const a=-starT*2+(i/6)*Math.PI*2, hue=((i/6)*360+starT*100)%360;
+    const dx=cx+Math.cos(a)*48, dy=cy+Math.sin(a)*48;
+    ctx.save(); ctx.translate(dx,dy); ctx.rotate(starT*3);
+    ctx.fillStyle=`hsl(${hue},100%,70%)`; ctx.shadowBlur=14; ctx.shadowColor=`hsl(${hue},100%,60%)`; ctx.globalAlpha=.85;
+    ctx.beginPath(); ctx.moveTo(0,-6); ctx.lineTo(6,0); ctx.lineTo(0,6); ctx.lineTo(-6,0); ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+  const og=ctx.createRadialGradient(cx,cy,0,cx,cy,26);
+  og.addColorStop(0,'rgba(255,255,255,.95)'); og.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.save(); ctx.beginPath(); ctx.arc(cx,cy,26,0,Math.PI*2); ctx.fillStyle=og; ctx.shadowBlur=35; ctx.shadowColor=`hsl(${(starT*55)%360},100%,60%)`; ctx.fill(); ctx.restore();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  THUNDER CLAP — both fists near each other
+// ─────────────────────────────────────────────────────────────────────────────
+let thunderT=0;
+function isFist(lms) {
+  return [[8,5],[12,9],[16,13],[20,17]].every(([ti,mi])=>
+    Math.hypot(lx(lms[ti])-lx(lms[mi]), ly(lms[ti])-ly(lms[mi])) < H()*.1
+  );
+}
+function drawThunder(lms0,lms1) {
+  thunderT+=.1;
+  const ax=lx(lms0[0]),ay=ly(lms0[0]),bx=lx(lms1[0]),by=ly(lms1[0]);
+  const mx=(ax+bx)*.5, my=(ay+by)*.5;
+  const rad=72+Math.sin(thunderT)*18;
+  [0,1,2].forEach(i=>{
+    const r=rad+i*28+Math.sin(thunderT*2+i)*8;
+    ctx.save(); ctx.beginPath(); ctx.arc(mx,my,r,0,Math.PI*2);
+    ctx.strokeStyle=`rgba(160,80,255,${.55-i*.13})`; ctx.lineWidth=7-i*1.5;
+    ctx.shadowBlur=28; ctx.shadowColor='#9933ff'; ctx.globalAlpha=.85; ctx.stroke(); ctx.restore();
+  });
+  for(let i=0;i<6;i++){
+    const a=(i/6)*Math.PI*2+thunderT;
+    const ex=mx+Math.cos(a)*(rad+55), ey=my+Math.sin(a)*(rad+55);
+    const pts=[]; const segs=7;
+    for(let j=0;j<=segs;j++){
+      const t=j/segs, jit=j>0&&j<segs?(Math.random()-.5)*16:0;
+      pts.push({x:mx+(ex-mx)*t+Math.cos(a+Math.PI/2)*jit, y:my+(ey-my)*t+Math.sin(a+Math.PI/2)*jit});
+    }
+    ctx.save(); ctx.beginPath(); ctx.moveTo(pts[0].x,pts[0].y); pts.forEach(p=>ctx.lineTo(p.x,p.y));
+    ctx.strokeStyle='#cc88ff'; ctx.lineWidth=2; ctx.shadowBlur=18; ctx.shadowColor='#8800ff';
+    ctx.globalAlpha=.6+Math.random()*.4; ctx.stroke(); ctx.restore();
+    if(Math.random()<.2) spawnP(ex,ey,{speed:3,color:'#cc88ff',glow:'#8844ff',type:'star',decay:.05,size:2.5});
+  }
+  const cg=ctx.createRadialGradient(mx,my,0,mx,my,44);
+  cg.addColorStop(0,'rgba(220,180,255,.85)'); cg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.save(); ctx.beginPath(); ctx.arc(mx,my,44,0,Math.PI*2); ctx.fillStyle=cg; ctx.shadowBlur=44; ctx.shadowColor='#9955ff'; ctx.fill(); ctx.restore();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  FINGER HEART — thumb tip × index tip crossing, other fingers curled
+// ─────────────────────────────────────────────────────────────────────────────
+const HEART_COLORS = ['#ff3366','#ff6699','#ff99bb','#ff44aa','#ff0055','#ff77cc','#ffaadd','#cc0044','#ff6622','#ffaaff'];
+
+// Heart particle class — rises upward with wobble
+class HeartParticle {
+  constructor(x, y, color, size) {
+    this.x = x; this.y = y;
+    this.color = color;
+    this.size = size;
+    this.life = 1;
+    this.decay = 0.008 + Math.random() * 0.008;
+    this.vx = (Math.random() - 0.5) * 2.5;
+    this.vy = -(1.5 + Math.random() * 2.5);
+    this.wobble = Math.random() * Math.PI * 2;
+    this.wobbleSpeed = 0.08 + Math.random() * 0.06;
+    this.rotation = (Math.random() - 0.5) * 0.4;
+    this.angle = (Math.random() - 0.5) * 0.5;
+  }
+  update() {
+    this.wobble += this.wobbleSpeed;
+    this.x += this.vx + Math.sin(this.wobble) * 0.8;
+    this.y += this.vy;
+    this.vy *= 0.99;
+    this.life -= this.decay;
+    this.size *= 0.993;
+    this.angle += this.rotation * 0.02;
+  }
+  draw() {
+    if (this.life <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = Math.min(this.life, 1);
+    ctx.shadowBlur = 18; ctx.shadowColor = this.color;
+    ctx.fillStyle = this.color;
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    const s = this.size;
+    // Heart shape via bezier curves
+    ctx.beginPath();
+    ctx.moveTo(0, s * 0.3);
+    ctx.bezierCurveTo(-s * 0.05, s * 0.1,  -s * 0.5, -s * 0.2, -s * 0.5, -s * 0.05);
+    ctx.bezierCurveTo(-s * 0.5, -s * 0.4,  -s * 0.05, -s * 0.55,  0, -s * 0.3);
+    ctx.bezierCurveTo( s * 0.05, -s * 0.55,  s * 0.5, -s * 0.4,   s * 0.5, -s * 0.05);
+    ctx.bezierCurveTo( s * 0.5, -s * 0.2,   s * 0.05,  s * 0.1,   0, s * 0.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+let heartParticles = [];
+let heartGestureActive = false;
+let heartBurstTimer = 0; // continuous burst while held
+
+function isFingerHeart(lms) {
+  // Thumb tip = 4, index tip = 8
+  // Finger heart: thumb and index tips are CLOSE (crossing/touching)
+  // Middle, ring, pinky are curled (tips below their MCPs)
+  const thumbTip  = { x: lx(lms[4]),  y: ly(lms[4])  };
+  const indexTip  = { x: lx(lms[8]),  y: ly(lms[8])  };
+  const thumbIP   = { x: lx(lms[3]),  y: ly(lms[3])  }; // thumb interphalangeal
+  const indexPIP  = { x: lx(lms[7]),  y: ly(lms[7])  }; // index PIP
+
+  const tipDist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
+
+  // Thumb and index tips must be close
+  if (tipDist > 65) return false;
+
+  // Middle finger curled: tip[12] below MCP[9]
+  const midCurled  = ly(lms[12]) > ly(lms[9])  - H() * 0.01;
+  // Ring curled: tip[16] below MCP[13]
+  const ringCurled = ly(lms[16]) > ly(lms[13]) - H() * 0.01;
+  // Pinky curled: tip[20] below MCP[17]
+  const pinkyCurled= ly(lms[20]) > ly(lms[17]) - H() * 0.01;
+
+  return midCurled && ringCurled && pinkyCurled;
+}
+
+function spawnHeartBurst(x, y) {
+  const count = 2 + Math.floor(Math.random() * 2);
+  for (let i = 0; i < count; i++) {
+    const color = HEART_COLORS[Math.floor(Math.random() * HEART_COLORS.length)];
+    const size  = 12 + Math.random() * 22;
+    // spread slightly from the pinch point
+    const ox = (Math.random() - 0.5) * 30;
+    const oy = (Math.random() - 0.5) * 20;
+    heartParticles.push(new HeartParticle(x + ox, y + oy, color, size));
+  }
+}
+
+function drawFingerHeartEffect(lms) {
+  // Hearts pop from between thumb tip and index tip
+  const hx = (lx(lms[4]) + lx(lms[8])) * 0.5;
+  const hy = (ly(lms[4]) + ly(lms[8])) * 0.5 - 10;
+
+  heartBurstTimer++;
+  // Burst every ~8 frames while gesture held
+  if (heartBurstTimer % 8 === 0) {
+    spawnHeartBurst(hx, hy);
+  }
+
+  // Glowing orb at pinch point
+  const og = ctx.createRadialGradient(hx, hy, 0, hx, hy, 28);
+  og.addColorStop(0, 'rgba(255,100,160,0.7)');
+  og.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.save();
+  ctx.beginPath(); ctx.arc(hx, hy, 28, 0, Math.PI * 2);
+  ctx.fillStyle = og; ctx.shadowBlur = 30; ctx.shadowColor = '#ff3366'; ctx.fill();
+  ctx.restore();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  HAND SKELETON
+// ─────────────────────────────────────────────────────────────────────────────
+const CONNS=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
+function drawSkeleton(lms) {
+  CONNS.forEach(([a,b])=>{
+    ctx.save(); ctx.beginPath();
+    ctx.moveTo(lx(lms[a]),ly(lms[a])); ctx.lineTo(lx(lms[b]),ly(lms[b]));
+    ctx.strokeStyle='rgba(255,140,30,0.22)'; ctx.lineWidth=1.5; ctx.shadowBlur=5; ctx.shadowColor='#ff8800'; ctx.stroke(); ctx.restore();
+  });
+  lms.forEach(l=>{
+    ctx.save(); ctx.beginPath(); ctx.arc(lx(l),ly(l),3,0,Math.PI*2);
+    ctx.fillStyle='rgba(255,180,50,0.55)'; ctx.shadowBlur=9; ctx.shadowColor='#ffaa00'; ctx.fill(); ctx.restore();
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  MAIN RENDER LOOP
+// ─────────────────────────────────────────────────────────────────────────────
+let lastResults=null;
+
+function render() {
+  requestAnimationFrame(render);
+  ctx.clearRect(0,0,W(),H());
+
+  // Draw video (already CSS-mirrored) via drawImage — we just need a plain draw
+  ctx.save();
+  ctx.translate(W(),0); ctx.scale(-1,1); // mirror to match CSS mirror on video element
+  ctx.drawImage(video,0,0,W(),H());
+  ctx.restore();
+
+  // Update & draw particles always
+  particles=particles.filter(p=>p.life>0);
+  if(particles.length>1000) particles.splice(0,particles.length-1000);
+  particles.forEach(p=>{p.update(); p.draw();});
+
+  // Heart particles — float up even after gesture ends
+  heartParticles=heartParticles.filter(p=>p.life>0);
+  if(heartParticles.length>200) heartParticles.splice(0,heartParticles.length-200);
+  heartParticles.forEach(p=>{p.update(); p.draw();});
+
+  const lms=lastResults?.multiHandLandmarks;
+  if(!lms?.length){ gname.style.opacity='0'; return; }
+
+  const lms0=lms[0]||null, lms1=lms[1]||null;
+  if(lms0) drawSkeleton(lms0);
+  if(lms1) drawSkeleton(lms1);
+
+  let label='';
+
+  // ── 1. FIRE PORTAL ──────────────────────────────────────────────────────
+  if(lms0) {
+    trackWrist(lms0);
+    const circ=checkCircle();
+    if(circ){ portalPos=circ; portalRad=circ.radius; portalFade=1; }
+  } else { wristTrail=[]; }
+
+  if(portalFade>0){
+    ctx.save(); ctx.globalAlpha=portalFade;
+    drawFirePortal(portalPos.x,portalPos.y,portalRad);
+    ctx.restore();
+    portalFade=Math.max(0,portalFade-.008);
+    label='🔥 FIRE PORTAL';
+  }
+
+  // ── 2. FINGER ENERGY LINES ──────────────────────────────────────────────
+  if(lms0&&lms1){
+    const touching=countTouchingFingers(lms0,lms1);
+    if(touching>=3){
+      touchActive=true;
+      stretchActive=true;
+      stretchTimer=STRETCH_HOLD;
+      label='⚡ PULL APART!';
+      // Draw lines while touching too
+      drawEnergyLines(lms0,lms1,1);
+    } else if(stretchActive && stretchTimer>0){
+      stretchTimer--;
+      const alpha=Math.min(1, stretchTimer/40);
+      drawEnergyLines(lms0,lms1,alpha);
+      label='⚡ ENERGY LINES';
+      if(stretchTimer<=0){ stretchActive=false; touchActive=false; }
+    } else {
+      touchActive=false;
+    }
+  } else {
+    if(stretchTimer>0){ stretchTimer=0; stretchActive=false; touchActive=false; }
+  }
+
+  // ── 3. OTHER GESTURES (single hand, only if no two-hand gesture) ────────
+  const twoHandActive = stretchActive || (lms0&&lms1&&isFist(lms0)&&isFist(lms1)&&Math.hypot(lx(lms0[0])-lx(lms1[0]),ly(lms0[0])-ly(lms1[0]))<W()*.2);
+
+  if(!twoHandActive){
+    const hand=lms0||lms1;
+    if(hand){
+      if(isFingerHeart(hand)){
+        drawFingerHeartEffect(hand); label='💖 FINGER HEART';
+        heartGestureActive=true;
+      } else {
+        heartGestureActive=false; heartBurstTimer=0;
+        if(isPeace(hand)){
+          drawStarBurst(hand); label='💫 STAR BURST';
+        } else if(isOpenPalm(hand)){
+          drawRuneShield(hand); label='✨ RUNE SHIELD';
+        }
+      }
+    }
+  }
+
+  // ── 4. THUNDER CLAP ─────────────────────────────────────────────────────
+  if(lms0&&lms1){
+    const d=Math.hypot(lx(lms0[0])-lx(lms1[0]), ly(lms0[0])-ly(lms1[0]));
+    if(isFist(lms0)&&isFist(lms1)&&d<W()*.22){
+      drawThunder(lms0,lms1); label='🌀 THUNDER CLAP';
+    }
+  }
+
+  if(label!==gname.textContent) gname.textContent=label;
+  gname.style.opacity=label?'1':'0';
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  MEDIAPIPE INIT
+// ─────────────────────────────────────────────────────────────────────────────
+function loadScript(src){ return new Promise((res,rej)=>{ const s=document.createElement('script'); s.src=src; s.onload=res; s.onerror=rej; document.head.appendChild(s); }); }
+
+async function init(){
+  const loadTxt=document.getElementById('load-text'), loadDiv=document.getElementById('loading');
+  try{
+    loadTxt.textContent='LOADING HAND TRACKER...';
+    await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js');
+    await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js');
+
+    loadTxt.textContent='OPENING CAMERA...';
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}}});
+    video.srcObject=stream;
+    await new Promise(r=>{ video.onloadedmetadata=r; });
+    await video.play();
+
+    loadTxt.textContent='CALIBRATING...';
+    const handsMP=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+    handsMP.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:0.72,minTrackingConfidence:0.65});
+    handsMP.onResults(r=>{ lastResults=r; });
+
+    const cam=new Camera(video,{onFrame:async()=>{ await handsMP.send({image:video}); },width:1280,height:720});
+    await cam.start();
+
+    loadDiv.style.opacity='0';
+    setTimeout(()=>loadDiv.style.display='none',1000);
+    render();
+  } catch(e){
+    document.getElementById('load-text').textContent='ERROR: '+e.message;
+    document.getElementById('load-text').style.color='#ff4444';
+  }
+}
+init();
+</script>
+</body>
+</html>
